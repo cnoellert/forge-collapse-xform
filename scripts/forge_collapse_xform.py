@@ -290,13 +290,20 @@ def _compute_resize_channels(resize_data):
 
     Resize operates in source space before crop-edges, so:
     - Position is negated (crop window vs surface) and scaled by base_scale
-    - Scale = base_scale * (channel/100) * 100
+    - Scale depends on resize mode:
+        - Crop Edges (type 2): uniform base_scale on both axes. The
+          Action's output resolution handles the crop automatically.
+          Flame stores internal Scaling values != 100 for aspect
+          compensation — these must NOT be applied as multiplicative
+          factors or the image undersizes.
+        - Other modes: base_scale * (Scaling/100) * 100
     - Keyframes pass through with same transforms applied to values only
       (handles stay as-is to preserve curve shape)
     """
     ChannelData, Keyframe = _ensure_parsers()
     bsx = resize_data.base_scale_x
     bsy = resize_data.base_scale_y
+    is_crop_edges = (resize_data.resize_type == 2)
 
     ch = {}
     r_pos_x = resize_data.channels.get("Position/x")
@@ -322,27 +329,68 @@ def _compute_resize_channels(resize_data):
                       kf.curve_order, kf.tangent_mode)
              for kf in r_pos_y.keyframes])
 
-    if r_scale_x:
-        def _rsx(v):
-            return bsx * (v / 100.0) * 100.0
-        ch["scaling/x"] = ChannelData(
-            "scaling/x", _rsx(r_scale_x.value),
-            [Keyframe(kf.frame, _rsx(kf.value), kf.r_handle_dx,
-                      kf.r_handle_dy * bsx, kf.l_handle_dx,
-                      kf.l_handle_dy * bsx, kf.curve_mode,
-                      kf.curve_order, kf.tangent_mode)
-             for kf in r_scale_x.keyframes])
+    if is_crop_edges:
+        # Crop Edges: Scaling pre-scales the effective source dimensions.
+        # Recompute base_scale including Scaling to get the true fill ratio.
+        # effective_scale = max(dest / (src * Scaling/100)) * 100
+        src_w = resize_data.src_width
+        src_h = resize_data.src_height
+        dest_w = resize_data.dest_width
+        dest_h = resize_data.dest_height
+        sx_val = r_scale_x.value if r_scale_x else 100.0
+        sy_val = r_scale_y.value if r_scale_y else 100.0
 
-    if r_scale_y:
-        def _rsy(v):
-            return bsy * (v / 100.0) * 100.0
-        ch["scaling/y"] = ChannelData(
-            "scaling/y", _rsy(r_scale_y.value),
-            [Keyframe(kf.frame, _rsy(kf.value), kf.r_handle_dx,
-                      kf.r_handle_dy * bsy, kf.l_handle_dx,
-                      kf.l_handle_dy * bsy, kf.curve_mode,
-                      kf.curve_order, kf.tangent_mode)
-             for kf in r_scale_y.keyframes])
+        def _crop_scale(sx_v, sy_v):
+            return max(dest_w / (src_w * sx_v / 100.0),
+                       dest_h / (src_h * sy_v / 100.0)) * 100.0
+
+        static_scale = _crop_scale(sx_val, sy_val)
+
+        # Convert Scaling keyframes to Action scale keyframes
+        kfs = []
+        if r_scale_x and r_scale_x.keyframes:
+            for i, kf in enumerate(r_scale_x.keyframes):
+                sy_kf = (r_scale_y.keyframes[i].value
+                         if r_scale_y and i < len(r_scale_y.keyframes)
+                         else sy_val)
+                s = _crop_scale(kf.value, sy_kf)
+                # Approximate handle scaling: ratio of new value to old
+                v_ratio = s / static_scale if static_scale else 1.0
+                kfs.append(Keyframe(
+                    kf.frame, s,
+                    kf.r_handle_dx, kf.r_handle_dy * v_ratio,
+                    kf.l_handle_dx, kf.l_handle_dy * v_ratio,
+                    kf.curve_mode, kf.curve_order, kf.tangent_mode))
+
+        ch["scaling/x"] = ChannelData("scaling/x", static_scale, list(kfs))
+        ch["scaling/y"] = ChannelData("scaling/y", static_scale, list(kfs))
+        _flog(f"    crop edges: effective scale {static_scale:.2f}% "
+              f"(Scaling={sx_val:.2f},{sy_val:.2f})")
+    else:
+        # Scaling pre-scales the source: effective = base / (Scaling/100)
+        if r_scale_x:
+            def _rsx(v):
+                return bsx / (v / 100.0) * 100.0
+            ch["scaling/x"] = ChannelData(
+                "scaling/x", _rsx(r_scale_x.value),
+                [Keyframe(kf.frame, _rsx(kf.value), kf.r_handle_dx,
+                          -kf.r_handle_dy * bsx * 10000.0 / (kf.value ** 2),
+                          kf.l_handle_dx,
+                          -kf.l_handle_dy * bsx * 10000.0 / (kf.value ** 2),
+                          kf.curve_mode, kf.curve_order, kf.tangent_mode)
+                 for kf in r_scale_x.keyframes])
+
+        if r_scale_y:
+            def _rsy(v):
+                return bsy / (v / 100.0) * 100.0
+            ch["scaling/y"] = ChannelData(
+                "scaling/y", _rsy(r_scale_y.value),
+                [Keyframe(kf.frame, _rsy(kf.value), kf.r_handle_dx,
+                          -kf.r_handle_dy * bsy * 10000.0 / (kf.value ** 2),
+                          kf.l_handle_dx,
+                          -kf.l_handle_dy * bsy * 10000.0 / (kf.value ** 2),
+                          kf.curve_mode, kf.curve_order, kf.tangent_mode)
+                 for kf in r_scale_y.keyframes])
 
     return ch
 
