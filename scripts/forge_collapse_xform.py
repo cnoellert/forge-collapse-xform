@@ -1294,15 +1294,18 @@ def _flatten_action(selection):
         temp_root = tempfile.mkdtemp(prefix="forge_flatten_", dir="/var/tmp")
         lines_ok, lines_skip, errors = [], [], []
         try:
-            for seg in with_action:
+            for index, seg in enumerate(with_action):
                 name = _seg_name(seg)
-                subdir = os.path.join(temp_root, _sanitize_name(name))
-                os.makedirs(subdir, exist_ok=True)
+                # Segments often share a name (the same source cut in twice):
+                # give each its own folder so setups never mix.
+                subdir = os.path.join(temp_root, f"{index:04d}_{_sanitize_name(name)}")
+                os.makedirs(subdir)
                 _flog(f"  processing: {name}")
                 result = _flatten_segment(seg, subdir)
                 _flog(f"  result: {result}")
                 if result["status"] == "ok":
                     lines_ok.append(f"{name}: " + ", ".join(result["merged"]))
+                    lines_ok += [f"    left alone: {note}" for note in result["notes"]]
                 elif result["status"] == "skipped":
                     lines_skip.append(f"{name}: {result['reason']}")
                 else:

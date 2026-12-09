@@ -90,12 +90,16 @@ An axis is left alone, which splits the chain around it, when it:
 - has an expression, or its name appears anywhere else in the Action (expressions, links)
 - follows a motion path, looks at or tracks a node, or is a look-at/tracking target
 - has an animated channel that extrapolates past its keys (a bake over the key span would be wrong outside it)
+- has a key whose CurveMode isn't bezier (hermite, say) on a cubic segment: only the bezier reading of handles is modelled
+- has `InvertMode` or `Global` switched on
+
+Two linked axes are only merged when their node settings match: motion blur (`MBlur`), visibility (`Flags HIDDEN`), the shadow switches, `IsLocked` and every other line an Axis carries besides its name, number, children, schematic position, import path and channels. Otherwise the removed axis's setting would be lost. The chain splits at that link, and the dialog names the setting that differs.
 
 A whole chain is left alone when the combined transform needs shear: a non-uniform scale on a parent of a rotated child. One Axis cannot hold that.
 
 **Animation.** If anything in the chain is keyed, the merged axis gets a key on every frame across the span of all the chain's keys. Channels that come out constant are written static. Rotations are kept continuous frame to frame (no wrap at 360).
 
-Each baked key is cubic with manual tangents set to the merged channel's own rate of change, so the frames in between, which motion blur samples, follow the chain too. Flame keeps a key's two handles in line, so each key gets one slope: the first key takes the outgoing rate, the last key the incoming, and the keys between take the mean of the two. Between frames the result is within about 0.0001 px of the chain at a few degrees of rotation a frame, and a few px at 40 or more degrees a frame. A sharp corner in a source curve between its ends (a linear key) is rounded over the frame on either side.
+Each baked key is cubic with manual tangents set to the merged channel's own rate of change, so the frames in between, which motion blur samples, follow the chain too. Flame keeps a key's two handles in line, so each key gets one slope: the first key takes the outgoing rate, the last key the incoming, and the keys between take the mean of the two. Between frames the result is within about 0.0001 px of the chain at a few degrees of rotation a frame, and a few px at 40 or more degrees a frame. A sharp corner in a source curve between its ends (a linear key) is rounded over the frame on either side. A stepped key (one after a `constant` segment) is ramped over the frame before it, since a cubic bake can't hold a jump. That key's tangent is taken from the side after the step.
 
 **The maths.** Row-vector, per axis:
 

@@ -21,7 +21,7 @@ if _here not in sys.path:
 from axis_flatten import (  # noqa: E402
     CENTRE, POSITION, ROTATION, SCALING, TRANSFORM_CHANNELS,
     NotRepresentable, axis_matrix, chain_matrix, decompose, eval_curve,
-    flatten_action_text, parse_node_blocks, _parse_curves, Curve, Key,
+    flatten_action_text, parse_node_blocks, _parse_curves, _eval_segment, Curve, Key,
 )
 
 
@@ -43,7 +43,7 @@ _AXIS_CHANNELS = [
 ]
 
 
-def _channel(name, value, keys=None, extrap="constant", expression=None):
+def _channel(name, value, keys=None, extrap="constant", expression=None, mode="bezier"):
     out = [f"\t\tChannel {name}\n",
            f"\t\t\tExtrapolation {extrap}\n",
            f"\t\t\tValue {value}\n"]
@@ -60,7 +60,7 @@ def _channel(name, value, keys=None, extrap="constant", expression=None):
                     "\t\t\t\tRHandle_dY 0\n",
                     "\t\t\t\tLHandle_dX -0.333333\n",
                     "\t\t\t\tLHandle_dY 0\n",
-                    "\t\t\t\tCurveMode bezier\n",
+                    f"\t\t\t\tCurveMode {mode}\n",
                     f"\t\t\t\tCurveOrder {order}\n",
                     "\t\t\t\tTangentMode smooth\n",
                     "\t\t\t\tEnd\n"]
@@ -71,22 +71,28 @@ def _channel(name, value, keys=None, extrap="constant", expression=None):
 
 
 def axis_block(number, name, children, values=None, keys=None, extrap=None,
-               expressions=None, path_size=0, look_at=-1, pos_y=0):
+               expressions=None, path_size=0, look_at=-1, pos_y=0,
+               node_lines=(), specifics_lines=(), modes=None, mblur="yes"):
     values = values or {}
     keys = keys or {}
     extrap = extrap or {}
     expressions = expressions or {}
     out = ["Node Axis\n", f"\tName {name}\n", f"\tNumber {number}\n"]
     out += [f"\tChild {c}\n" for c in children]
-    out += ["\tMotionPath no\n", "\tPosX 0\n", f"\tPosY {pos_y}\n",
+    out += ["\tMotionPath no\n"] + [f"\t{line}\n" for line in node_lines]
+    out += ["\tPosX 0\n", f"\tPosY {pos_y}\n",
             "\tOutputsSize 1\n", "\t0\n", "\tSpecifics\n", "\t{\n"]
     for ch, default in _AXIS_CHANNELS:
         out += _channel(ch, values.get(ch, default), keys.get(ch),
-                        extrap.get(ch, "constant"), expressions.get(ch))
+                        extrap.get(ch, "constant"), expressions.get(ch),
+                        (modes or {}).get(ch, "bezier"))
     out += ["\t\tChannelEnd\n", "\t\tPath position\n", "\t\t\tDimension 3\n",
             "\t\t\tClosed no\n", f"\t\t\tSize {path_size}\n", "\t\t\tEnd\n",
-            "\n", "\t\tMBlur yes\n", f"\t\tLookAtNodeIdx {look_at}\n",
-            "\t\tTrackingCamera -1\n", "\t\t}\n", "\t}\n", "End\n"]
+            "\n", f"\t\tMBlur {mblur}\n", f"\t\tLookAtNodeIdx {look_at}\n",
+            "\t\tTrackingCamera -1\n"]
+    out += [f"\t\t{line}\n" for line in specifics_lines]
+    out += ["\t\tCoNodeFlags\n", "\t\tCollapsed yes\n", "\t\tCoNodeFlagsEnd\n",
+            "\t\t}\n", "\t}\n", "End\n"]
     return out
 
 
@@ -538,6 +544,169 @@ class TestRealFixtures(unittest.TestCase):
                     world = chain_matrix([_values(before[n][1], f) for n in m.names])
                     merged = axis_matrix(_values(after[m.names[0]][1], f))
                     _assert_matrix_close(self, world, merged)
+
+
+def _chain_of(*axes):
+    """axes: (name, axis_block kwargs). Numbers 1..n, scene -> 1 -> ... -> surface."""
+    n = len(axes)
+    blocks = [group_block([1])]
+    for i, (name, kwargs) in enumerate(axes):
+        blocks.append(axis_block(i + 1, name, [i + 2], **kwargs))
+    blocks.append(surface_block(n + 1))
+    return action_text(*blocks)
+
+
+class TestNodeSettings(unittest.TestCase):
+    """Deleting A2..An must not drop what they carry besides their transform."""
+
+    def test_differing_motion_blur_is_not_merged(self):
+        text = _chain_of(("axis1", {"values": {"position/x": 10}}),
+                         ("axis2", {"values": {"rotation/z": 30}, "mblur": "no"}))
+        result = flatten_action_text(text)
+        self.assertFalse(result.changed)
+        self.assertTrue(any("axis1 > axis2" in s and "MBlur" in s
+                            for s in result.skipped), result.skipped)
+
+    def test_hidden_child_is_not_merged(self):
+        text = _chain_of(("axis1", {}),
+                         ("axis2", {"node_lines": ["Flags HIDDEN&SCHEMATIC_HIDDEN"]}))
+        result = flatten_action_text(text)
+        self.assertFalse(result.changed)
+        self.assertTrue(any("Flags" in s for s in result.skipped), result.skipped)
+
+    def test_shadow_setting_is_not_merged(self):
+        text = _chain_of(("axis1", {"node_lines": ["ShadowCaster yes"]}),
+                         ("axis2", {"node_lines": ["ShadowCaster no"]}))
+        self.assertFalse(flatten_action_text(text).changed)
+
+    def test_schematic_only_differences_still_merge(self):
+        # Schematic placement, a schematic-only flag, an import path and the
+        # collapsed state of the node don't change what renders.
+        text = _chain_of(
+            ("axis1", {"values": {"position/x": 10}, "pos_y": 0}),
+            ("axis2", {"values": {"rotation/z": 30}, "pos_y": -150,
+                       "node_lines": ["Flags SCHEMATIC_HIDDEN",
+                                      'ImportPath "/RootNode/Cube.axis"']}))
+        result = flatten_action_text(text)
+        self.assertEqual([m.names for m in result.merged], [["axis1", "axis2"]])
+
+    def test_matching_settings_merge_and_are_kept(self):
+        text = _chain_of(("axis1", {"mblur": "no", "node_lines": ["Flags HIDDEN"]}),
+                         ("axis2", {"mblur": "no", "node_lines": ["Flags HIDDEN"],
+                                    "values": {"position/y": 5}}))
+        result = flatten_action_text(text)
+        self.assertTrue(result.changed)
+        top = result.text.split("Name axis1")[1].split("\nEnd\n")[0]
+        self.assertIn("\tFlags HIDDEN\n", top)
+        self.assertIn("\t\tMBlur no\n", top)
+
+    def test_a_break_splits_the_chain(self):
+        text = _chain_of(("axis1", {"values": {"position/x": 10}}),
+                         ("axis2", {"values": {"rotation/z": 30}}),
+                         ("axis3", {"values": {"position/y": 5}, "mblur": "no"}),
+                         ("axis4", {"values": {"rotation/x": 20}, "mblur": "no"}))
+        result = flatten_action_text(text)
+        self.assertEqual([m.names for m in result.merged],
+                         [["axis1", "axis2"], ["axis3", "axis4"]])
+        _assert_merge_preserves(self, text, result.text, ["axis1", "axis2"], "axis1", [0])
+        _assert_merge_preserves(self, text, result.text, ["axis3", "axis4"], "axis3", [0])
+
+    def test_invert_mode_is_refused(self):
+        text = _chain_of(("axis1", {}),
+                         ("axis2", {"specifics_lines": ["InvertMode yes"]}))
+        result = flatten_action_text(text)
+        self.assertFalse(result.changed)
+        self.assertTrue(any("InvertMode" in s for s in result.skipped), result.skipped)
+
+
+class TestCurveModes(unittest.TestCase):
+
+    def test_hermite_on_a_cubic_segment_is_refused(self):
+        text = _chain_of(
+            ("axis1", {"keys": {"position/x": [(1, 0, "cubic"), (10, 50, "cubic")]},
+                       "modes": {"position/x": "hermite"}}),
+            ("axis2", {"values": {"rotation/z": 30}}))
+        result = flatten_action_text(text)
+        self.assertFalse(result.changed)
+        self.assertTrue(any("hermite" in s for s in result.skipped), result.skipped)
+
+    def test_hermite_on_a_stepped_curve_still_merges(self):
+        # Real Actions carry hermite keys on constant segments, where the
+        # mode has no effect.
+        text = _chain_of(
+            ("axis1", {"keys": {"position/x": [(1, 0, "constant"), (10, 50, "constant")]},
+                       "modes": {"position/x": "hermite"}}),
+            ("axis2", {"values": {"rotation/z": 30}}))
+        self.assertTrue(flatten_action_text(text).changed)
+
+
+class TestSteppedKeys(unittest.TestCase):
+    """A small jump after a constant segment must not become a huge tangent."""
+
+    def _slopes(self, text):
+        result = flatten_action_text(text)
+        px = _axes_by_name(result.text)["axis1"][1]["position/x"]
+        return px, {k.frame: k.r_dy / k.r_dx for k in px.keys}
+
+    def test_step_at_the_last_key(self):
+        text = simple_chain([
+            ("axis1", {}, None),
+            ("axis2", {}, {"position/x": [(1, 0, "constant"), (5, 0.5, "cubic")]}),
+        ])
+        px, slope = self._slopes(text)
+        self.assertTrue(all(abs(m) <= 0.5 + 1e-6 for m in slope.values()), slope)
+        for i in range(9):
+            v = eval_curve(px, 4 + i / 8)
+            self.assertGreaterEqual(v, -1e-6)
+            self.assertLessEqual(v, 0.5 + 1e-6)
+
+    def test_step_between_keys_takes_the_outgoing_slope(self):
+        text = simple_chain([
+            ("axis1", {}, None),
+            ("axis2", {}, {"position/x": [(1, 0, "constant"), (5, 0.5, "linear"),
+                                          (9, 2.5, "linear")]}),
+        ])
+        _, slope = self._slopes(text)
+        self.assertAlmostEqual(slope[5], 0.5, places=3)
+        self.assertAlmostEqual(slope[4], 0.0, places=3)
+
+
+class TestReport(unittest.TestCase):
+
+    def test_cancelling_animation_is_not_reported_as_baked(self):
+        text = simple_chain([
+            ("axis1", {}, {"rotation/z": [(1, 0, "linear"), (30, 30, "linear")]}),
+            ("axis2", {}, {"rotation/z": [(1, 0, "linear"), (30, -30, "linear")]}),
+        ])
+        result = flatten_action_text(text)
+        self.assertTrue(result.changed)
+        self.assertIsNone(result.merged[0].baked_frames)
+        curves = _axes_by_name(result.text)["axis1"][1]
+        self.assertFalse(any(curves[ch].keys for ch in TRANSFORM_CHANNELS))
+
+
+class TestEvalCurveSearch(unittest.TestCase):
+
+    def test_matches_a_forward_scan(self):
+        rng = random.Random(7)
+        frames = sorted({rng.randint(0, 400) for _ in range(120)})
+        frames.insert(10, frames[10])           # a zero-width segment
+        keys = [Key(frame=float(f), value=rng.uniform(-50, 50),
+                    r_dx=1 / 3, r_dy=rng.uniform(-5, 5),
+                    l_dx=-1 / 3, l_dy=rng.uniform(-5, 5),
+                    curve_order=rng.choice(["cubic", "linear", "constant"]))
+                for f in frames]
+        curve = Curve(name="position/x", value=0.0, keys=keys)
+
+        def scan(frame):
+            for a, b in zip(keys, keys[1:]):
+                if a.frame <= frame < b.frame:
+                    return _eval_segment(a, b, frame)
+            return keys[-1].value
+
+        for i in range(1, 4000):
+            f = frames[0] + i * (frames[-1] - frames[0]) / 4000
+            self.assertEqual(eval_curve(curve, f), scan(f), f)
 
 
 if __name__ == "__main__":

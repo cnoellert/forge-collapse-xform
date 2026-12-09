@@ -32,10 +32,18 @@ Verified on Flame 2027.1 (2026-12-09) by rendering a two-axis chain and its
 flattened single axis and differencing them: identical for chaining, scale
 before rotation, centre as rotation and scale pivot on parent and child, and
 combined rotations. The rotation order was found the same way: of the six
-Euler orders only Z-Y-X rendered identical. (forge-rays' axes.py uses
-X-Y-Z, which is wrong for an axis rotated about more than one axis.)
+Euler orders only Z-Y-X rendered identical. (forge-rays' axes.py used
+X-Y-Z until b73d78a, which is wrong for an axis rotated about more than one axis.)
 Channels this does not model (shear, reference*, offset, lookAt) make an
-axis ineligible rather than being guessed at.
+axis ineligible rather than being guessed at, as do keys whose CurveMode
+isn't bezier on a cubic segment (only the bezier reading of handles is
+modelled) and an axis with InvertMode or Global switched on.
+
+Node settings
+-------------
+A2..An are deleted, so anything they carry besides their transform would be
+lost: motion blur, visibility (Flags HIDDEN), shadow casting and so on. Two
+axes are only merged when every such setting matches; see _node_settings.
 
 The combined linear part is decomposed back into S . Rz . Ry . Rx. That is
 only possible when the rows of the 3x3 are orthogonal; a non-uniform scale
@@ -54,14 +62,18 @@ handle's slope on load, live 2027.1), so a key has one slope: the first key
 takes the outgoing derivative, the last the incoming, and the keys between
 take the mean of the two. A corner in a source curve between the ends (a
 linear key) is therefore rounded over the frame either side of it. Where a
-derivative can't be trusted (near gimbal lock, or an Euler branch flip
-inside the step) the key falls back to the chord slope.
+derivative can't be trusted (near gimbal lock, an Euler branch flip inside
+the step, or a stepped source key - a jump after a CurveOrder constant
+segment) that side is dropped: the key takes the other side's slope, or the
+chord slope if it has none. A step itself can't be held by a cubic bake; it
+is ramped over the frame before it.
 
 Channels that come out constant are written static. Runs with animated
 channels that extrapolate non-constantly are skipped: a bake over the key
 span would be wrong outside it.
 """
 
+import bisect
 import math
 import re
 from dataclasses import dataclass, field
@@ -103,6 +115,18 @@ UNMODELED_CHANNELS = {
 
 _LINEAR_EXTRAP = frozenset({"linear", "EXTRAP_LINEAR"})
 
+# Node-level lines that identify or place an axis rather than change what it
+# renders; every other line must match for two axes to merge.
+_IGNORED_NODE_LINES = frozenset({
+    "Name", "Number", "Child", "PosX", "PosY", "OutputsSize",
+    "IsSoftImported", "ImportPath", "Specifics", "{", "}", "0",
+})
+# Specifics-level lines that are UI state only.
+_IGNORED_SPECIFICS_LINES = frozenset({"Collapsed", "ChannelEnd", "Path"})
+# Settings that change the axis maths itself: anything but the default makes
+# the axis ineligible.
+_REQUIRED_SETTINGS = {"InvertMode": "no", "Global": "no"}
+
 _ORTHO_TOL = 1e-6      # |dot| between normalised rows before we call it shear
 _CONST_TOL = 1e-7      # relative tolerance for "this channel is constant"
 _GIMBAL_TOL = 1e-7     # |cos(ry)| below this is treated as gimbal lock
@@ -129,6 +153,7 @@ class Key:
     l_dx: float = 0.0
     l_dy: float = 0.0
     curve_order: str = "cubic"
+    curve_mode: str = "bezier"
 
 
 @dataclass
@@ -141,6 +166,12 @@ class Curve:
     start: int = 0          # line index of "Channel ..." within the node block
     end: int = 0            # line index of the channel's End within the block
     indent: str = "\t\t"
+    _frames: list = field(default=None, repr=False, compare=False)
+
+    def key_frames(self):
+        if self._frames is None or len(self._frames) != len(self.keys):
+            self._frames = [k.frame for k in self.keys]
+        return self._frames
 
 
 @dataclass
@@ -158,6 +189,7 @@ class AxisInfo:
     node: NodeBlock
     curves: dict            # channel name -> Curve
     reason: str = ""        # non-empty: ineligible, and why
+    settings: tuple = ()    # (key, value) node settings that must match to merge
 
 
 @dataclass
@@ -266,6 +298,8 @@ def _parse_curves(block_lines):
                         key.l_dy = float(v)
                     elif k == "CurveOrder":
                         key.curve_order = v.strip()
+                    elif k == "CurveMode":
+                        key.curve_mode = v.strip()
             elif s.startswith("Extrapolation "):
                 curve.extrapolation = s.split(None, 1)[1].strip()
             elif s.startswith("Value "):
@@ -320,10 +354,10 @@ def eval_curve(curve, frame):
         if curve.extrapolation in _LINEAR_EXTRAP:
             return k1.value + _boundary_slope(k1, keys[-2], False) * (frame - k1.frame)
         return k1.value
-    for i in range(len(keys) - 1):
-        if keys[i].frame <= frame < keys[i + 1].frame:
-            return _eval_segment(keys[i], keys[i + 1], frame)
-    return keys[-1].value
+    # keys[i].frame <= frame < keys[i + 1].frame; bisect_right skips
+    # zero-width segments the way a forward scan would.
+    i = bisect.bisect_right(curve.key_frames(), frame) - 1
+    return _eval_segment(keys[i], keys[i + 1], frame)
 
 
 def _slope(dx, dy):
@@ -523,10 +557,77 @@ def _is_default(curve, default):
     return abs(curve.value - default) < _UNMODELED_TOL
 
 
+def _node_settings(block_lines):
+    """Everything an axis carries besides identity, layout and channels.
+
+    The node-level lines (one tab, before Specifics) and the Specifics-level
+    lines after the channels (two tabs), as (key, value) pairs in file order.
+    Schematic-only flags are dropped from Flags.
+    """
+    out = []
+    in_specifics = after_channels = False
+    for raw in block_lines[1:]:
+        line = raw.rstrip("\r\n")
+        if line.startswith("\tSpecifics"):
+            in_specifics = True
+            continue
+        if in_specifics:
+            if line == "\t\tChannelEnd":
+                after_channels = True
+                continue
+            if not after_channels or not line.startswith("\t\t") \
+                    or line.startswith("\t\t\t"):
+                continue
+            ignored = _IGNORED_SPECIFICS_LINES
+        else:
+            if not line.startswith("\t") or line.startswith("\t\t"):
+                continue
+            ignored = _IGNORED_NODE_LINES
+        parts = line.strip().split(None, 1)
+        if not parts or parts[0] in ignored:
+            continue
+        key, value = parts[0], (parts[1].strip() if len(parts) > 1 else "")
+        if key == "Flags":
+            value = "&".join(sorted(t for t in value.split("&")
+                                    if t and not t.startswith("SCHEMATIC")))
+            if not value:
+                continue
+        out.append((key, value))
+    return tuple(out)
+
+
+def _settings_diff(a, b):
+    """Names of the settings that differ between two axes."""
+    da, db = dict(a), dict(b)
+    keys = [k for k, _ in a] + [k for k, _ in b if k not in da]
+    seen = []
+    for k in keys:
+        if da.get(k) != db.get(k) and k not in seen:
+            seen.append(k)
+    if not seen and a != b:
+        seen.append("settings")
+    return seen
+
+
+def _non_bezier_cubic(curve):
+    """A key whose CurveMode isn't bezier and that shapes a cubic segment."""
+    keys = curve.keys
+    for i, k in enumerate(keys):
+        if k.curve_mode == "bezier":
+            continue
+        outgoing = k.curve_order == "cubic" and i < len(keys) - 1
+        incoming = i > 0 and keys[i - 1].curve_order == "cubic"
+        if outgoing or incoming:
+            return k
+    return None
+
+
 def _axis_info(lines, node, name_refs, number_refs):
     block = lines[node.start:node.end + 1]
     curves = _parse_curves(block)
-    info = AxisInfo(node=node, curves=curves)
+    settings = _node_settings(block)
+    info = AxisInfo(node=node, curves=curves, settings=settings)
+    held = dict(settings)
 
     if any(c.has_expression for c in curves.values()):
         info.reason = "has expressions"
@@ -549,11 +650,21 @@ def _axis_info(lines, node, name_refs, number_refs):
                 info.reason = f"uses {ch}, which flattening doesn't model"
                 break
     if not info.reason:
+        for key, default in _REQUIRED_SETTINGS.items():
+            if key in held and held[key] != default:
+                info.reason = f"has {key} {held[key]}, which flattening doesn't model"
+                break
+    if not info.reason:
         for ch in TRANSFORM_CHANNELS:
             c = curves.get(ch)
             if c is not None and c.keys and c.extrapolation != "constant":
                 info.reason = (f"{ch} extrapolates ({c.extrapolation}) past "
                                "its keys")
+                break
+            k = _non_bezier_cubic(c) if c is not None else None
+            if k is not None:
+                info.reason = (f"{ch} has a {k.curve_mode} key at frame "
+                               f"{_fmt(k.frame)}, which flattening doesn't model")
                 break
     return info
 
@@ -575,14 +686,18 @@ def _references(lines, axis_nodes):
     return names, numbers
 
 
-def find_runs(nodes, eligible):
-    """Linear Axis runs of length >= 2 among `eligible` (dict number->info)."""
+def find_runs(nodes, eligible, breaks=None):
+    """Linear Axis runs of length >= 2 among `eligible` (dict number->info).
+
+    Two linked axes whose node settings differ aren't merged; each such link
+    is appended to `breaks` as (parent number, child number) if given.
+    """
     parents = {}
     for node in nodes:
         for child in node.children:
             parents.setdefault(child, []).append(node.number)
 
-    def _next(num):
+    def _linked(num):
         node = eligible[num].node
         if len(node.children) != 1:
             return None
@@ -590,6 +705,18 @@ def find_runs(nodes, eligible):
         if child in eligible and parents.get(child) == [num]:
             return child
         return None
+
+    def _next(num):
+        child = _linked(num)
+        if child is not None and eligible[child].settings == eligible[num].settings:
+            return child
+        return None
+
+    if breaks is not None:
+        for num in sorted(eligible, key=lambda n: eligible[n].node.start):
+            child = _linked(num)
+            if child is not None and _next(num) is None:
+                breaks.append((num, child))
 
     continuations = set()
     for num in eligible:
@@ -630,8 +757,29 @@ def _decompose_at(infos, frame, ref):
     return decompose(chain_matrix(per_axis), centre, ref)
 
 
-def _one_sided(infos, frame, mid, ref, sign):
+def _steps(infos):
+    """Frames where a source channel jumps: the key after a constant segment."""
+    out = set()
+    for info in infos:
+        for ch in TRANSFORM_CHANNELS:
+            c = info.curves.get(ch)
+            if c is None:
+                continue
+            for prev, key in zip(c.keys, c.keys[1:]):
+                if prev.curve_order == "constant" and key.value != prev.value:
+                    out.add(key.frame)
+    return sorted(out)
+
+
+def _one_sided(infos, frame, mid, ref, sign, steps=()):
     """d(channel)/d(frame) on one side of `frame`, or None where it can't be trusted."""
+    # A source curve evaluates to the new value at its step frame, so the
+    # left probe crosses a step at d when frame - eps < d <= frame, the right
+    # one when frame < d <= frame + eps.
+    lo, hi = (frame - _SLOPE_EPS, frame) if sign < 0 else (frame, frame + _SLOPE_EPS)
+    i = bisect.bisect_right(steps, lo)
+    if i < len(steps) and steps[i] <= hi:
+        return {ch: None for ch in WRITTEN_CHANNELS}
     try:
         other = _decompose_at(infos, frame + sign * _SLOPE_EPS, ref)
     except NotRepresentable:
@@ -671,6 +819,7 @@ def _bake_run(infos):
 
     series = {ch: [] for ch in WRITTEN_CHANNELS}
     slopes = {ch: [] for ch in WRITTEN_CHANNELS}
+    steps = _steps(infos)
     ref = None
     for f in frames:
         if ref is None:
@@ -681,8 +830,8 @@ def _bake_run(infos):
             series[ch].append(out[ch])
         if key_frames:
             is_first, is_last = f == frames[0], f == frames[-1]
-            left = {} if is_first else _one_sided(infos, f, out, ref, -1)
-            right = {} if is_last else _one_sided(infos, f, out, ref, +1)
+            left = {} if is_first else _one_sided(infos, f, out, ref, -1, steps)
+            right = {} if is_last else _one_sided(infos, f, out, ref, +1, steps)
             for ch in WRITTEN_CHANNELS:
                 slopes[ch].append(_key_slope(left.get(ch), right.get(ch),
                                              is_first, is_last))
@@ -805,7 +954,14 @@ def flatten_action_text(text):
 
     edits = []      # (start, end_inclusive, replacement_lines)
     merged = []
-    for run in find_runs(nodes, eligible):
+    breaks = []
+    runs = find_runs(nodes, eligible, breaks)
+    for parent, child in breaks:
+        a, b = eligible[parent], eligible[child]
+        diff = ", ".join(_settings_diff(a.settings, b.settings))
+        skipped.append(f"{a.node.name or parent} > {b.node.name or child}: not "
+                       f"merged, their node settings differ ({diff})")
+    for run in runs:
         run_infos = [eligible[n] for n in run]
         names = [i.node.name for i in run_infos]
         top, bottom = run_infos[0], run_infos[-1]
@@ -824,9 +980,11 @@ def flatten_action_text(text):
                       _rewrite_top_block(lines, top, bottom, frames, series, slopes)))
         for info in run_infos[1:]:
             edits.append((info.node.start, info.node.end, []))
+        animated = frames and any(not _is_constant(series[ch])
+                                  for ch in WRITTEN_CHANNELS)
         merged.append(MergedRun(
             names=names, numbers=list(run),
-            baked_frames=(frames[0], frames[-1]) if frames else None))
+            baked_frames=(frames[0], frames[-1]) if animated else None))
 
     for start, end, repl in sorted(edits, key=lambda e: e[0], reverse=True):
         lines[start:end + 1] = repl
