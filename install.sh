@@ -29,6 +29,7 @@ DEPLOY_ITEMS=(
     "scripts/forge_collapse_xform.py"
     "scripts/parsers.py"
     "scripts/action_builder.py"
+    "scripts/axis_flatten.py"
     "version/version.py"
 )
 

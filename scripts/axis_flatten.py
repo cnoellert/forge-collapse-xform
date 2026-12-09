@@ -1,0 +1,764 @@
+"""
+forge_collapse_xform.axis_flatten
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Flatten linear chains of Axis nodes in an Action setup into single axes.
+
+Pure Python, stdlib only, no Flame imports: safe to unit test.
+
+Entry point:
+    flatten_action_text(text) -> FlattenResult
+
+What gets merged
+----------------
+A *run* is a chain A1 -> A2 -> ... -> An (n >= 2) of Axis nodes where every
+axis but the last has exactly one child (the next one), and every axis but
+the first has exactly one parent (the previous one). Such a run is replaced
+by A1 alone, carrying the combined transform, with An's children re-parented
+onto it. A1 keeps its Number, Name, parents and centre (pivot); A2..An are
+removed. Node numbers are NOT compacted, so nothing that points at a node by
+number has to be rewritten.
+
+Axis maths
+----------
+Row-vector convention (p' = p . M), Flame frame, in raw channel units:
+
+    M = T(-centre) . S . Rz . Ry . Rx . T(centre) . T(position)
+
+with scaling in percent (100 = identity) and rotation in degrees: Flame
+applies an axis's Z rotation first, then Y, then X. A chain composes child
+first: world = M_n . ... . M_1 (An is closest to the geometry).
+
+Verified on Flame 2027.1 (2026-12-09) by rendering a two-axis chain and its
+flattened single axis and differencing them: identical for chaining, scale
+before rotation, centre as rotation and scale pivot on parent and child, and
+combined rotations. The rotation order was found the same way: of the six
+Euler orders only Z-Y-X rendered identical. (forge-rays' axes.py uses
+X-Y-Z, which is wrong for an axis rotated about more than one axis.)
+Channels this does not model (shear, reference*, offset, lookAt) make an
+axis ineligible rather than being guessed at.
+
+The combined linear part is decomposed back into S . Rz . Ry . Rx. That is
+only possible when the rows of the 3x3 are orthogonal; a non-uniform scale
+under a rotation produces shear, and such a run is skipped with a reason.
+
+Animation
+---------
+If any channel in a run is keyed, the merged axis is baked with one key per
+frame over the span of all the run's keys, cubic with chord-slope (smooth)
+tangents. Channels that come out constant are written static. Runs with
+animated channels that extrapolate non-constantly are skipped: a bake over
+the key span would be wrong outside it.
+"""
+
+import math
+import re
+from dataclasses import dataclass, field
+
+
+# ---------------------------------------------------------------------------
+# Channel vocabulary
+# ---------------------------------------------------------------------------
+
+POSITION = ("position/x", "position/y", "position/z")
+ROTATION = ("rotation/x", "rotation/y", "rotation/z")
+SCALING = ("scaling/x", "scaling/y", "scaling/z")
+CENTRE = ("centre/x", "centre/y", "centre/z")
+
+TRANSFORM_CHANNELS = POSITION + ROTATION + SCALING + CENTRE
+WRITTEN_CHANNELS = POSITION + ROTATION + SCALING
+
+_DEFAULTS = {name: 0.0 for name in TRANSFORM_CHANNELS}
+_DEFAULTS.update({name: 100.0 for name in SCALING})
+
+# Channels the matrix composition does not model, with their defaults.
+# Any non-default value (static or keyed) makes the axis ineligible.
+UNMODELED_CHANNELS = {
+    "shearing/x": 0.0,
+    "shearing/y": 0.0,
+    "shearing/z": 0.0,
+    "offset": 0.0,
+    "lookAt": 0.0,
+    "referencePosition/x": 0.0,
+    "referencePosition/y": 0.0,
+    "referencePosition/z": 0.0,
+    "referenceRotation/x": 0.0,
+    "referenceRotation/y": 0.0,
+    "referenceRotation/z": 0.0,
+    "referenceScale/x": 100.0,
+    "referenceScale/y": 100.0,
+    "referenceScale/z": 100.0,
+}
+
+_LINEAR_EXTRAP = frozenset({"linear", "EXTRAP_LINEAR"})
+
+_ORTHO_TOL = 1e-6      # |dot| between normalised rows before we call it shear
+_CONST_TOL = 1e-7      # relative tolerance for "this channel is constant"
+_GIMBAL_TOL = 1e-7     # |cos(ry)| below this is treated as gimbal lock
+# Flame leaves float noise in channels nobody touched (shearing/x of
+# -1.5e-05 on an untouched axis in a real Action); below this an unmodeled
+# channel still counts as default.
+_UNMODELED_TOL = 1e-4
+
+
+class NotRepresentable(Exception):
+    """The combined transform cannot be held by a single Axis."""
+
+
+# ---------------------------------------------------------------------------
+# Parsed structures
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Key:
+    frame: float
+    value: float
+    r_dx: float = 0.0
+    r_dy: float = 0.0
+    l_dx: float = 0.0
+    l_dy: float = 0.0
+    curve_order: str = "cubic"
+
+
+@dataclass
+class Curve:
+    name: str
+    value: float
+    keys: list
+    extrapolation: str = "constant"
+    has_expression: bool = False
+    start: int = 0          # line index of "Channel ..." within the node block
+    end: int = 0            # line index of the channel's End within the block
+    indent: str = "\t\t"
+
+
+@dataclass
+class NodeBlock:
+    node_type: str
+    start: int              # line index of "Node ..."
+    end: int                # line index of the closing "End"
+    number: int = -1
+    name: str = ""
+    children: list = field(default_factory=list)
+
+
+@dataclass
+class AxisInfo:
+    node: NodeBlock
+    curves: dict            # channel name -> Curve
+    reason: str = ""        # non-empty: ineligible, and why
+
+
+@dataclass
+class MergedRun:
+    names: list             # axis names, top (scene side) first
+    numbers: list
+    baked_frames: tuple     # (first, last) or None when static
+
+
+@dataclass
+class FlattenResult:
+    text: str
+    merged: list            # list of MergedRun
+    skipped: list           # list of str reasons (one per refused run/axis)
+
+    @property
+    def changed(self):
+        return bool(self.merged)
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+_RE_NODE = re.compile(r"^Node (.+?)\s*$")
+_RE_NUMBER = re.compile(r"^\tNumber (-?\d+)\s*$")
+_RE_NAME = re.compile(r"^\tName (.*?)\s*$")
+_RE_CHILD = re.compile(r"^\tChild (-?\d+)\s*$")
+_RE_CHANNEL = re.compile(r"^(\t\t)Channel (\S.*?)\s*$")
+_RE_REF_IDX = re.compile(r"^\t+(?:LookAtNodeIdx|TrackingCamera) (-?\d+)\s*$")
+
+
+def parse_node_blocks(lines):
+    """Split an _action.action line list into top-level Node blocks."""
+    nodes = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = _RE_NODE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        block = NodeBlock(node_type=m.group(1), start=i, end=n - 1)
+        j = i + 1
+        while j < n:
+            raw = lines[j].rstrip("\r\n")
+            if raw == "End":
+                block.end = j
+                break
+            mm = _RE_NUMBER.match(raw)
+            if mm:
+                block.number = int(mm.group(1))
+            mm = _RE_NAME.match(raw)
+            if mm and not block.name:
+                block.name = mm.group(1)
+            mm = _RE_CHILD.match(raw)
+            if mm:
+                block.children.append(int(mm.group(1)))
+            j += 1
+        nodes.append(block)
+        i = block.end + 1
+    return nodes
+
+
+def _parse_curves(block_lines):
+    """Parse the Specifics channels of one node block (relative indices)."""
+    curves = {}
+    i = 0
+    n = len(block_lines)
+    while i < n:
+        raw = block_lines[i].rstrip("\r\n")
+        m = _RE_CHANNEL.match(raw)
+        if not m:
+            i += 1
+            continue
+        indent, name = m.group(1), m.group(2)
+        inner = indent + "\t"
+        curve = Curve(name=name, value=0.0, keys=[], start=i, indent=indent)
+        j = i + 1
+        key = None
+        while j < n:
+            line = block_lines[j].rstrip("\r\n")
+            if line == inner + "End":
+                break
+            s = line.strip()
+            if line.startswith(inner + "Key ") and line[len(inner):].startswith("Key "):
+                key = Key(frame=0.0, value=0.0)
+                curve.keys.append(key)
+            elif key is not None and s == "End":
+                key = None
+            elif key is not None:
+                parts = s.split(None, 1)
+                if len(parts) == 2:
+                    k, v = parts
+                    if k == "Frame":
+                        key.frame = float(v)
+                    elif k == "Value":
+                        key.value = float(v)
+                    elif k == "RHandle_dX":
+                        key.r_dx = float(v)
+                    elif k == "RHandle_dY":
+                        key.r_dy = float(v)
+                    elif k == "LHandle_dX":
+                        key.l_dx = float(v)
+                    elif k == "LHandle_dY":
+                        key.l_dy = float(v)
+                    elif k == "CurveOrder":
+                        key.curve_order = v.strip()
+            elif s.startswith("Extrapolation "):
+                curve.extrapolation = s.split(None, 1)[1].strip()
+            elif s.startswith("Value "):
+                curve.value = float(s.split(None, 1)[1])
+            elif s.startswith("Expression"):
+                curve.has_expression = True
+            j += 1
+        curve.end = j
+        curves[name] = curve
+        i = j + 1
+    return curves
+
+
+def _motion_path_size(block_lines):
+    """Number of points on the axis's motion path (0 if none)."""
+    for i, raw in enumerate(block_lines):
+        if raw.rstrip("\r\n").startswith("\t\tPath "):
+            for line in block_lines[i + 1:]:
+                s = line.strip()
+                if s.startswith("Size "):
+                    return int(s.split()[1])
+                if s == "End":
+                    break
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Curve evaluation (ported from forge_rays/anim.py)
+# ---------------------------------------------------------------------------
+# Flame key handles are a DIRECTION (slope dy/dx), not an offset. A cubic
+# segment's control points sit at 1/3 span along those slopes. The outgoing
+# key's CurveOrder governs the segment: cubic | linear | constant.
+
+def eval_curve(curve, frame):
+    keys = curve.keys
+    if not keys:
+        return curve.value
+    if len(keys) == 1:
+        k = keys[0]
+        if curve.extrapolation in _LINEAR_EXTRAP:
+            m = (_slope(k.l_dx, k.l_dy) if frame < k.frame
+                 else _slope(k.r_dx, k.r_dy))
+            return k.value + m * (frame - k.frame)
+        return k.value
+    if frame <= keys[0].frame:
+        k0 = keys[0]
+        if curve.extrapolation in _LINEAR_EXTRAP:
+            return k0.value + _boundary_slope(k0, keys[1], True) * (frame - k0.frame)
+        return k0.value
+    if frame >= keys[-1].frame:
+        k1 = keys[-1]
+        if curve.extrapolation in _LINEAR_EXTRAP:
+            return k1.value + _boundary_slope(k1, keys[-2], False) * (frame - k1.frame)
+        return k1.value
+    for i in range(len(keys) - 1):
+        if keys[i].frame <= frame < keys[i + 1].frame:
+            return _eval_segment(keys[i], keys[i + 1], frame)
+    return keys[-1].value
+
+
+def _slope(dx, dy):
+    return dy / dx if dx != 0.0 else 0.0
+
+
+def _boundary_slope(end_key, neighbor, incoming):
+    dx = end_key.l_dx if incoming else end_key.r_dx
+    dy = end_key.l_dy if incoming else end_key.r_dy
+    if dx != 0.0:
+        return dy / dx
+    span = neighbor.frame - end_key.frame
+    return (neighbor.value - end_key.value) / span if span else 0.0
+
+
+def _eval_segment(k0, k1, frame):
+    f0, v0, f1, v1 = k0.frame, k0.value, k1.frame, k1.value
+    if f1 <= f0:
+        return v1
+    if k0.curve_order == "constant":
+        return v0
+    if k0.curve_order != "cubic":
+        return v0 + (frame - f0) / (f1 - f0) * (v1 - v0)
+    span = f1 - f0
+    m0 = _slope(k0.r_dx, k0.r_dy)
+    m1 = _slope(k1.l_dx, k1.l_dy)
+    x1 = min(max(f0 + span / 3.0, f0), f1)
+    x2 = min(max(f1 - span / 3.0, f0), f1)
+    y1 = v0 + m0 * span / 3.0
+    y2 = v1 - m1 * span / 3.0
+    lo, hi = 0.0, 1.0
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        if _bezier(f0, x1, x2, f1, mid) < frame:
+            lo = mid
+        else:
+            hi = mid
+    return _bezier(v0, y1, y2, v1, 0.5 * (lo + hi))
+
+
+def _bezier(p0, p1, p2, p3, s):
+    u = 1.0 - s
+    return u * u * u * p0 + 3 * u * u * s * p1 + 3 * u * s * s * p2 + s * s * s * p3
+
+
+# ---------------------------------------------------------------------------
+# Matrix maths (4x4, row-vector)
+# ---------------------------------------------------------------------------
+
+def _identity():
+    return [[1.0 if r == c else 0.0 for c in range(4)] for r in range(4)]
+
+
+def _matmul(a, b):
+    return [[sum(a[r][k] * b[k][c] for k in range(4)) for c in range(4)]
+            for r in range(4)]
+
+
+def _translate(x, y, z):
+    m = _identity()
+    m[3][0], m[3][1], m[3][2] = x, y, z
+    return m
+
+
+def _scale(x, y, z):
+    m = _identity()
+    m[0][0], m[1][1], m[2][2] = x, y, z
+    return m
+
+
+def _rot_x(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return [[1, 0, 0, 0], [0, c, s, 0], [0, -s, c, 0], [0, 0, 0, 1]]
+
+
+def _rot_y(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return [[c, 0, -s, 0], [0, 1, 0, 0], [s, 0, c, 0], [0, 0, 0, 1]]
+
+
+def _rot_z(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return [[c, s, 0, 0], [-s, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+
+
+def axis_matrix(v):
+    """Local matrix of one Axis from a dict of channel values."""
+    g = lambda name: v.get(name, _DEFAULTS[name])  # noqa: E731
+    cx, cy, cz = g("centre/x"), g("centre/y"), g("centre/z")
+    m = _identity()
+    for op in (
+        _translate(-cx, -cy, -cz),
+        _scale(g("scaling/x") / 100.0, g("scaling/y") / 100.0, g("scaling/z") / 100.0),
+        _rot_z(g("rotation/z")),
+        _rot_y(g("rotation/y")),
+        _rot_x(g("rotation/x")),
+        _translate(cx, cy, cz),
+        _translate(g("position/x"), g("position/y"), g("position/z")),
+    ):
+        m = _matmul(m, op)
+    return m
+
+
+def chain_matrix(values_top_first):
+    """World matrix of a chain; values listed scene side first."""
+    m = _identity()
+    for v in values_top_first:          # M_n . ... . M_1  ==  fold from the top
+        m = _matmul(axis_matrix(v), m)
+    return m
+
+
+def _unwrap(angle, ref):
+    return angle + 360.0 * round((ref - angle) / 360.0)
+
+
+def _euler_candidates(r, ref):
+    """Rotation (x, y, z) in degrees with Rz.Ry.Rx == r (row-vector), near `ref`.
+
+    In column-vector terms r^T = Rx(a).Ry(b).Rz(g), so with m = r^T:
+    sin b = m[0][2], a = atan2(-m[1][2], m[2][2]), g = atan2(-m[0][1], m[0][0]).
+    """
+    sb = max(-1.0, min(1.0, r[2][0]))
+    b = math.asin(sb)
+    sols = []
+    if abs(math.cos(b)) > _GIMBAL_TOL:
+        a = math.atan2(-r[2][1], r[2][2])
+        g = math.atan2(-r[1][0], r[0][0])
+        sols.append((a, b, g))
+        sols.append((a + math.pi, math.pi - b, g + math.pi))
+    else:
+        # Gimbal lock: only a+g (b = +90) or g-a (b = -90) is defined.
+        g = math.radians(ref[2])
+        phi = math.atan2(r[0][1], r[1][1])
+        a = phi - g if sb > 0 else g - phi
+        sols.append((a, b, g))
+    out = []
+    for sol in sols:
+        deg = [math.degrees(x) for x in sol]
+        out.append(tuple(_unwrap(d, rf) for d, rf in zip(deg, ref)))
+    return out
+
+
+def decompose(m, centre, ref_rotation):
+    """Split a world matrix into one Axis's position/rotation/scaling (S.Rz.Ry.Rx).
+
+    `centre` is kept as the merged axis's pivot; position compensates.
+    `ref_rotation` picks between equivalent Euler solutions (continuity).
+    """
+    lin = [row[:3] for row in m[:3]]
+    t = m[3][:3]
+    norms = [math.sqrt(sum(x * x for x in row)) for row in lin]
+    if min(norms) < 1e-12:
+        raise NotRepresentable("a zero scale collapses the chain")
+    unit = [[x / n for x in row] for row, n in zip(lin, norms)]
+    for i in range(3):
+        for j in range(i + 1, 3):
+            if abs(sum(unit[i][k] * unit[j][k] for k in range(3))) > _ORTHO_TOL:
+                raise NotRepresentable(
+                    "the chain produces shear (non-uniform scale under a "
+                    "rotation), which one Axis can't hold")
+    det = (unit[0][0] * (unit[1][1] * unit[2][2] - unit[1][2] * unit[2][1])
+           - unit[0][1] * (unit[1][0] * unit[2][2] - unit[1][2] * unit[2][0])
+           + unit[0][2] * (unit[1][0] * unit[2][1] - unit[1][1] * unit[2][0]))
+    sign_sets = [(1, 1, 1)] if det > 0 else [(-1, 1, 1), (1, -1, 1), (1, 1, -1)]
+
+    best = None
+    for signs in sign_sets:
+        rot = [[x * s for x in row] for row, s in zip(unit, signs)]
+        scales = [n * s for n, s in zip(norms, signs)]
+        for euler in _euler_candidates(rot, ref_rotation):
+            dist = sum(abs(e - r) for e, r in zip(euler, ref_rotation))
+            if best is None or dist < best[0] - 1e-9:
+                best = (dist, euler, scales)
+    _, euler, scales = best
+
+    # M = T(-c).L.T(c).T(p)  ->  translation row t = -c.L + c + p
+    c_lin = [sum(centre[k] * lin[k][j] for k in range(3)) for j in range(3)]
+    pos = [t[j] + c_lin[j] - centre[j] for j in range(3)]
+
+    out = {}
+    for name, v in zip(POSITION, pos):
+        out[name] = v
+    for name, v in zip(ROTATION, euler):
+        out[name] = v
+    for name, v in zip(SCALING, scales):
+        out[name] = v * 100.0
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Eligibility and run detection
+# ---------------------------------------------------------------------------
+
+def _is_default(curve, default):
+    if curve.keys:
+        return all(abs(k.value - default) < _UNMODELED_TOL for k in curve.keys)
+    return abs(curve.value - default) < _UNMODELED_TOL
+
+
+def _axis_info(lines, node, name_refs, number_refs):
+    block = lines[node.start:node.end + 1]
+    curves = _parse_curves(block)
+    info = AxisInfo(node=node, curves=curves)
+
+    if any(c.has_expression for c in curves.values()):
+        info.reason = "has expressions"
+    elif node.name in name_refs:
+        info.reason = "is referenced by name elsewhere in the Action"
+    elif node.number in number_refs:
+        info.reason = "is a look-at or tracking target"
+    elif _motion_path_size(block) > 0:
+        info.reason = "follows a motion path"
+    else:
+        for raw in block:
+            m = _RE_REF_IDX.match(raw.rstrip("\r\n"))
+            if m and int(m.group(1)) >= 0:
+                info.reason = "looks at or tracks another node"
+                break
+    if not info.reason:
+        for ch, default in UNMODELED_CHANNELS.items():
+            c = curves.get(ch)
+            if c is not None and not _is_default(c, default):
+                info.reason = f"uses {ch}, which flattening doesn't model"
+                break
+    if not info.reason:
+        for ch in TRANSFORM_CHANNELS:
+            c = curves.get(ch)
+            if c is not None and c.keys and c.extrapolation != "constant":
+                info.reason = (f"{ch} extrapolates ({c.extrapolation}) past "
+                               "its keys")
+                break
+    return info
+
+
+def _references(lines, axis_nodes):
+    """Names and numbers of axes that something else in the file points at."""
+    numbers = set()
+    for raw in lines:
+        m = _RE_REF_IDX.match(raw.rstrip("\r\n"))
+        if m and int(m.group(1)) >= 0:
+            numbers.add(int(m.group(1)))
+    names = set()
+    text_lines = [raw for raw in lines if not _RE_NAME.match(raw.rstrip("\r\n"))]
+    body = "".join(text_lines)
+    for node in axis_nodes:
+        if node.name and re.search(
+                r"(?<![\w.])" + re.escape(node.name) + r"(?![\w])", body):
+            names.add(node.name)
+    return names, numbers
+
+
+def find_runs(nodes, eligible):
+    """Linear Axis runs of length >= 2 among `eligible` (dict number->info)."""
+    parents = {}
+    for node in nodes:
+        for child in node.children:
+            parents.setdefault(child, []).append(node.number)
+
+    def _next(num):
+        node = eligible[num].node
+        if len(node.children) != 1:
+            return None
+        child = node.children[0]
+        if child in eligible and parents.get(child) == [num]:
+            return child
+        return None
+
+    continuations = set()
+    for num in eligible:
+        nxt = _next(num)
+        if nxt is not None:
+            continuations.add(nxt)
+
+    runs = []
+    for num in sorted(eligible, key=lambda n: eligible[n].node.start):
+        if num in continuations:
+            continue
+        run = [num]
+        nxt = _next(num)
+        while nxt is not None and nxt not in run:
+            run.append(nxt)
+            nxt = _next(nxt)
+        if len(run) >= 2:
+            runs.append(run)
+    return runs
+
+
+# ---------------------------------------------------------------------------
+# Baking
+# ---------------------------------------------------------------------------
+
+def _values_at(info, frame):
+    return {ch: eval_curve(info.curves[ch], frame) if ch in info.curves
+            else _DEFAULTS[ch] for ch in TRANSFORM_CHANNELS}
+
+
+def _bake_run(infos):
+    """Evaluate a run per frame. Returns (frames or None, {channel: [values]})."""
+    key_frames = [k.frame for info in infos for ch in TRANSFORM_CHANNELS
+                  if ch in info.curves for k in info.curves[ch].keys]
+    if key_frames:
+        first, last = math.floor(min(key_frames)), math.ceil(max(key_frames))
+        frames = list(range(int(first), int(last) + 1))
+    else:
+        frames = [0]
+
+    series = {ch: [] for ch in WRITTEN_CHANNELS}
+    ref = None
+    for f in frames:
+        per_axis = [_values_at(info, f) for info in infos]
+        if ref is None:
+            ref = [sum(v[ch] for v in per_axis) for ch in ROTATION]
+        centre = [per_axis[0][ch] for ch in CENTRE]
+        out = decompose(chain_matrix(per_axis), centre, ref)
+        ref = [out[ch] for ch in ROTATION]
+        for ch in WRITTEN_CHANNELS:
+            series[ch].append(out[ch])
+    return (frames if key_frames else None), series
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def _fmt(v):
+    if abs(v) < 1e-9:
+        return "0"
+    if float(v).is_integer() and abs(v) < 1e15:
+        return str(int(v))
+    return f"{v:.9g}"
+
+
+def _is_constant(values):
+    v0 = values[0]
+    return all(abs(v - v0) <= _CONST_TOL * max(1.0, abs(v0)) for v in values)
+
+
+def render_channel(indent, name, frames, values):
+    """Channel block in Flame's text layout (Key at channel-content indent)."""
+    inner = indent + "\t"
+    out = [f"{indent}Channel {name}\n",
+           f"{inner}Extrapolation constant\n",
+           f"{inner}Value {_fmt(values[0])}\n"]
+    if frames is None or _is_constant(values):
+        out.append(f"{inner}Uncollapsed\n")
+        out.append(f"{inner}End\n")
+        return out
+
+    n = len(frames)
+    out.append(f"{inner}Size {n}\n")
+    out.append(f"{inner}KeyVersion 2\n")
+    third = 1.0 / 3.0
+    for i, (f, v) in enumerate(zip(frames, values)):
+        lo, hi = max(i - 1, 0), min(i + 1, n - 1)
+        slope = (values[hi] - values[lo]) / (frames[hi] - frames[lo]) if hi != lo else 0.0
+        kin = inner + "\t"
+        out += [
+            f"{inner}Key {i}\n",
+            f"{kin}Frame {_fmt(f)}\n",
+            f"{kin}Value {_fmt(v)}\n",
+            f"{kin}RHandle_dX {_fmt(third)}\n",
+            f"{kin}RHandle_dY {_fmt(slope * third)}\n",
+            f"{kin}LHandle_dX {_fmt(-third)}\n",
+            f"{kin}LHandle_dY {_fmt(-slope * third)}\n",
+            f"{kin}CurveMode bezier\n",
+            f"{kin}CurveOrder cubic\n",
+            f"{kin}TangentMode smooth\n",
+            f"{kin}End\n",
+        ]
+    out.append(f"{inner}End\n")
+    return out
+
+
+def _rewrite_top_block(lines, top, bottom, frames, series):
+    block = list(lines[top.node.start:top.node.end + 1])
+
+    # Channels: replace from the bottom of the block up so indices hold.
+    targets = sorted((top.curves[ch] for ch in WRITTEN_CHANNELS),
+                     key=lambda c: c.start, reverse=True)
+    for c in targets:
+        block[c.start:c.end + 1] = render_channel(c.indent, c.name, frames,
+                                                  series[c.name])
+
+    # Children: top takes over the bottom axis's children.
+    child_idx = [i for i, raw in enumerate(block) if _RE_CHILD.match(raw.rstrip("\r\n"))]
+    new_children = [f"\tChild {c}\n" for c in bottom.node.children]
+    if child_idx:
+        at = child_idx[0]
+        for i in reversed(child_idx):
+            del block[i]
+    else:
+        at = next(i + 1 for i, raw in enumerate(block)
+                  if _RE_NUMBER.match(raw.rstrip("\r\n")))
+    block[at:at] = new_children
+    return block
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def flatten_action_text(text):
+    """Merge every linear Axis run in an _action.action text."""
+    lines = text.splitlines(keepends=True)
+    nodes = parse_node_blocks(lines)
+    axis_nodes = [n for n in nodes if n.node_type == "Axis"]
+    name_refs, number_refs = _references(lines, axis_nodes)
+
+    axis_numbers = {n.number for n in axis_nodes}
+    axis_children = {c for n in axis_nodes for c in n.children}
+
+    eligible = {}
+    skipped = []
+    for node in axis_nodes:
+        info = _axis_info(lines, node, name_refs, number_refs)
+        if not info.reason:
+            eligible[node.number] = info
+        elif axis_numbers.intersection(node.children) or node.number in axis_children:
+            # Only worth reporting when it sits in a chain of axes.
+            skipped.append(f"{node.name or node.number}: {info.reason}")
+
+    edits = []      # (start, end_inclusive, replacement_lines)
+    merged = []
+    for run in find_runs(nodes, eligible):
+        run_infos = [eligible[n] for n in run]
+        names = [i.node.name for i in run_infos]
+        top, bottom = run_infos[0], run_infos[-1]
+        missing = [ch for ch in WRITTEN_CHANNELS if ch not in top.curves]
+        if missing:
+            skipped.append(f"{' > '.join(names)}: {top.node.name} has no "
+                           f"{missing[0]} channel to write")
+            continue
+        try:
+            frames, series = _bake_run(run_infos)
+        except NotRepresentable as exc:
+            skipped.append(f"{' > '.join(names)}: {exc}")
+            continue
+
+        edits.append((top.node.start, top.node.end,
+                      _rewrite_top_block(lines, top, bottom, frames, series)))
+        for info in run_infos[1:]:
+            edits.append((info.node.start, info.node.end, []))
+        merged.append(MergedRun(
+            names=names, numbers=list(run),
+            baked_frames=(frames[0], frames[-1]) if frames else None))
+
+    for start, end, repl in sorted(edits, key=lambda e: e[0], reverse=True):
+        lines[start:end + 1] = repl
+
+    return FlattenResult(text="".join(lines), merged=merged, skipped=skipped)
