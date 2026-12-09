@@ -44,10 +44,22 @@ under a rotation produces shear, and such a run is skipped with a reason.
 Animation
 ---------
 If any channel in a run is keyed, the merged axis is baked with one key per
-frame over the span of all the run's keys, cubic with chord-slope (smooth)
-tangents. Channels that come out constant are written static. Runs with
-animated channels that extrapolate non-constantly are skipped: a bake over
-the key span would be wrong outside it.
+frame over the span of all the run's keys. Each key is cubic with manual
+tangents set from the merged channel's own derivative, so frames in between
+(which motion blur samples) follow the chain too: ~1e-4 px at a few degrees a
+frame, a few px at 40+ a frame.
+
+Flame keeps a key's handles collinear (it turns the left handle onto the right
+handle's slope on load, live 2027.1), so a key has one slope: the first key
+takes the outgoing derivative, the last the incoming, and the keys between
+take the mean of the two. A corner in a source curve between the ends (a
+linear key) is therefore rounded over the frame either side of it. Where a
+derivative can't be trusted (near gimbal lock, or an Euler branch flip
+inside the step) the key falls back to the chord slope.
+
+Channels that come out constant are written static. Runs with animated
+channels that extrapolate non-constantly are skipped: a bake over the key
+span would be wrong outside it.
 """
 
 import math
@@ -608,8 +620,47 @@ def _values_at(info, frame):
             else _DEFAULTS[ch] for ch in TRANSFORM_CHANNELS}
 
 
+_SLOPE_EPS = 1e-4       # frames; step for one-sided derivatives at baked keys
+_SLOPE_MAX_STEP = 1.0   # a channel moving more than this in one eps step is a branch flip
+
+
+def _decompose_at(infos, frame, ref):
+    per_axis = [_values_at(info, frame) for info in infos]
+    centre = [per_axis[0][ch] for ch in CENTRE]
+    return decompose(chain_matrix(per_axis), centre, ref)
+
+
+def _one_sided(infos, frame, mid, ref, sign):
+    """d(channel)/d(frame) on one side of `frame`, or None where it can't be trusted."""
+    try:
+        other = _decompose_at(infos, frame + sign * _SLOPE_EPS, ref)
+    except NotRepresentable:
+        return {ch: None for ch in WRITTEN_CHANNELS}
+    out = {}
+    for ch in WRITTEN_CHANNELS:
+        step = other[ch] - mid[ch]
+        out[ch] = None if not math.isfinite(step) or abs(step) > _SLOPE_MAX_STEP \
+            else sign * step / _SLOPE_EPS
+    return out
+
+
+def _key_slope(left, right, first, last):
+    """One slope for a key: Flame keeps a key's two handles collinear."""
+    if first:
+        return right
+    if last:
+        return left
+    if left is None or right is None:
+        return right if left is None else left
+    return 0.5 * (left + right)
+
+
 def _bake_run(infos):
-    """Evaluate a run per frame. Returns (frames or None, {channel: [values]})."""
+    """Evaluate a run per frame.
+
+    Returns (frames or None, {channel: [values]}, slopes or None) where slopes is
+    {channel: [slope per key]}; a None slope means "use the chord".
+    """
     key_frames = [k.frame for info in infos for ch in TRANSFORM_CHANNELS
                   if ch in info.curves for k in info.curves[ch].keys]
     if key_frames:
@@ -619,17 +670,25 @@ def _bake_run(infos):
         frames = [0]
 
     series = {ch: [] for ch in WRITTEN_CHANNELS}
+    slopes = {ch: [] for ch in WRITTEN_CHANNELS}
     ref = None
     for f in frames:
-        per_axis = [_values_at(info, f) for info in infos]
         if ref is None:
-            ref = [sum(v[ch] for v in per_axis) for ch in ROTATION]
-        centre = [per_axis[0][ch] for ch in CENTRE]
-        out = decompose(chain_matrix(per_axis), centre, ref)
+            ref = [sum(_values_at(info, f)[ch] for info in infos) for ch in ROTATION]
+        out = _decompose_at(infos, f, ref)
         ref = [out[ch] for ch in ROTATION]
         for ch in WRITTEN_CHANNELS:
             series[ch].append(out[ch])
-    return (frames if key_frames else None), series
+        if key_frames:
+            is_first, is_last = f == frames[0], f == frames[-1]
+            left = {} if is_first else _one_sided(infos, f, out, ref, -1)
+            right = {} if is_last else _one_sided(infos, f, out, ref, +1)
+            for ch in WRITTEN_CHANNELS:
+                slopes[ch].append(_key_slope(left.get(ch), right.get(ch),
+                                             is_first, is_last))
+    if not key_frames:
+        return None, series, None
+    return frames, series, slopes
 
 
 # ---------------------------------------------------------------------------
@@ -649,8 +708,12 @@ def _is_constant(values):
     return all(abs(v - v0) <= _CONST_TOL * max(1.0, abs(v0)) for v in values)
 
 
-def render_channel(indent, name, frames, values):
-    """Channel block in Flame's text layout (Key at channel-content indent)."""
+def render_channel(indent, name, frames, values, slopes=None):
+    """Channel block in Flame's text layout (Key at channel-content indent).
+
+    `slopes`, if given, is one slope per key in value-per-frame; a None entry
+    falls back to the chord slope through the neighbouring keys.
+    """
     inner = indent + "\t"
     out = [f"{indent}Channel {name}\n",
            f"{inner}Extrapolation constant\n",
@@ -666,7 +729,9 @@ def render_channel(indent, name, frames, values):
     third = 1.0 / 3.0
     for i, (f, v) in enumerate(zip(frames, values)):
         lo, hi = max(i - 1, 0), min(i + 1, n - 1)
-        slope = (values[hi] - values[lo]) / (frames[hi] - frames[lo]) if hi != lo else 0.0
+        chord = (values[hi] - values[lo]) / (frames[hi] - frames[lo]) if hi != lo else 0.0
+        slope = slopes[i] if slopes and slopes[i] is not None else chord
+        # Handles reach a third of the way to the neighbouring key (keys are 1 frame apart).
         kin = inner + "\t"
         out += [
             f"{inner}Key {i}\n",
@@ -678,22 +743,27 @@ def render_channel(indent, name, frames, values):
             f"{kin}LHandle_dY {_fmt(-slope * third)}\n",
             f"{kin}CurveMode bezier\n",
             f"{kin}CurveOrder cubic\n",
-            f"{kin}TangentMode smooth\n",
+            # "smooth" makes Flame recompute the handles on load (live,
+            # 2027.1); manual with automatic slopes off keeps ours.
+            f"{kin}RightAutomaticSlope no\n",
+            f"{kin}LeftAutomaticSlope no\n",
+            f"{kin}TangentMode manual\n",
             f"{kin}End\n",
         ]
     out.append(f"{inner}End\n")
     return out
 
 
-def _rewrite_top_block(lines, top, bottom, frames, series):
+def _rewrite_top_block(lines, top, bottom, frames, series, slopes=None):
     block = list(lines[top.node.start:top.node.end + 1])
 
     # Channels: replace from the bottom of the block up so indices hold.
     targets = sorted((top.curves[ch] for ch in WRITTEN_CHANNELS),
                      key=lambda c: c.start, reverse=True)
     for c in targets:
-        block[c.start:c.end + 1] = render_channel(c.indent, c.name, frames,
-                                                  series[c.name])
+        block[c.start:c.end + 1] = render_channel(
+            c.indent, c.name, frames, series[c.name],
+            slopes[c.name] if slopes else None)
 
     # Children: top takes over the bottom axis's children.
     child_idx = [i for i, raw in enumerate(block) if _RE_CHILD.match(raw.rstrip("\r\n"))]
@@ -745,13 +815,13 @@ def flatten_action_text(text):
                            f"{missing[0]} channel to write")
             continue
         try:
-            frames, series = _bake_run(run_infos)
+            frames, series, slopes = _bake_run(run_infos)
         except NotRepresentable as exc:
             skipped.append(f"{' > '.join(names)}: {exc}")
             continue
 
         edits.append((top.node.start, top.node.end,
-                      _rewrite_top_block(lines, top, bottom, frames, series)))
+                      _rewrite_top_block(lines, top, bottom, frames, series, slopes)))
         for info in run_infos[1:]:
             edits.append((info.node.start, info.node.end, []))
         merged.append(MergedRun(

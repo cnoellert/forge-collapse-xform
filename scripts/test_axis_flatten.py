@@ -403,6 +403,58 @@ class TestFlattenAnimated(unittest.TestCase):
         self.assertAlmostEqual(values[-1], 400.0, places=6)
         self.assertTrue(all(abs(b - a) < 60 for a, b in zip(values, values[1:])))
 
+    def test_subframes_follow_the_chain(self):
+        # Motion blur samples between frames: the baked cubic must track the
+        # chain there too, not only on the keys. ~7 deg a frame under a rotated,
+        # moving child; chord-slope tangents were ~0.6 px off here.
+        text = simple_chain([
+            ("axis1", {"position/x": 200, "rotation/x": 15, "rotation/y": 25},
+             {"rotation/z": [(1, 0, "linear"), (10, 60, "linear")],
+              "position/x": [(1, -100, "linear"), (10, 250, "linear")]}),
+            ("axis2", {"position/x": -60, "position/y": 30, "rotation/y": -35},
+             {"rotation/x": [(1, 0, "linear"), (10, 30, "linear")]}),
+        ])
+        result = flatten_action_text(text)
+        old = _axes_by_name(text)
+        new = _axes_by_name(result.text)
+        corners = [(-480, -270, 0), (480, -270, 0), (480, 270, 0), (-480, 270, 0)]
+
+        def place(m, p):
+            return [sum(p[k] * m[k][j] for k in range(3)) + m[3][j] for j in range(3)]
+
+        worst = 0.0
+        for i in range(9 * 8 + 1):
+            f = 1 + i / 8
+            world = chain_matrix([_values(old[n][1], f) for n in ("axis1", "axis2")])
+            merged = axis_matrix(_values(new["axis1"][1], f))
+            for p in corners:
+                a, b = place(world, p), place(merged, p)
+                worst = max(worst, math.dist(a, b))
+        self.assertLess(worst, 0.05)
+
+    def test_key_tangents_are_manual_and_collinear(self):
+        # Flame turns a key's left handle onto its right handle's slope when it
+        # loads a setup, and recomputes "smooth" handles outright (live,
+        # 2027.1). So every key has one slope: the first key the outgoing
+        # derivative, the last the incoming, a corner between them the mean.
+        text = simple_chain([
+            ("axis1", {}, {"position/x": [(1, 0, "linear"), (5, 100, "linear"),
+                                          (10, 100, "linear")]}),
+            ("axis2", {"position/y": 10}, None),
+        ])
+        result = flatten_action_text(text)
+        px = _axes_by_name(result.text)["axis1"][1]["position/x"]
+        for k in px.keys:
+            self.assertAlmostEqual(k.l_dy / k.l_dx, k.r_dy / k.r_dx, places=6)
+        slope = {k.frame: k.r_dy / k.r_dx for k in px.keys}
+        self.assertAlmostEqual(slope[1], 25.0, places=3)    # outgoing
+        self.assertAlmostEqual(slope[5], 12.5, places=3)    # mean of 25 and 0
+        self.assertAlmostEqual(slope[10], 0.0, places=3)    # incoming
+        self.assertAlmostEqual(eval_curve(px, 1.5), 12.5, places=3)
+        self.assertEqual(result.text.count("TangentMode manual"), len(px.keys))
+        self.assertNotIn("TangentMode smooth", result.text.split("Name axis1")[1]
+                         .split("Name surface1")[0])
+
     def test_constant_outputs_stay_static(self):
         text = simple_chain([
             ("axis1", {}, {"position/x": [(0, 0, "linear"), (10, 50, "linear")]}),

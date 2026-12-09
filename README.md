@@ -93,7 +93,9 @@ An axis is left alone, which splits the chain around it, when it:
 
 A whole chain is left alone when the combined transform needs shear: a non-uniform scale on a parent of a rotated child. One Axis cannot hold that.
 
-**Animation.** If anything in the chain is keyed, the merged axis gets a key on every frame across the span of all the chain's keys, cubic with smooth (chord-slope) tangents. Channels that come out constant are written static. Rotations are kept continuous frame to frame (no wrap at 360).
+**Animation.** If anything in the chain is keyed, the merged axis gets a key on every frame across the span of all the chain's keys. Channels that come out constant are written static. Rotations are kept continuous frame to frame (no wrap at 360).
+
+Each baked key is cubic with manual tangents set to the merged channel's own rate of change, so the frames in between, which motion blur samples, follow the chain too. Flame keeps a key's two handles in line, so each key gets one slope: the first key takes the outgoing rate, the last key the incoming, and the keys between take the mean of the two. Between frames the result is within about 0.0001 px of the chain at a few degrees of rotation a frame, and a few px at 40 or more degrees a frame. A sharp corner in a source curve between its ends (a linear key) is rounded over the frame on either side.
 
 **The maths.** Row-vector, per axis:
 
@@ -111,7 +113,9 @@ Flame applies an axis's Z rotation first, then Y, then X. The merged axis keeps 
 - an animated chain, frames 1-10: largest difference 0.0005 on every frame;
 - a flattened Action whose node numbers have a gap: loads and renders normally.
 
-Not covered: motion-blur subframes between the baked keys, and the timeline (segment) path, which uses `save_setup`/`load_setup` on the effect instead of a Batch node.
+The timeline path was then run on a segment's Action (`_flatten_segment`, through `save_setup`/`load_setup` on the effect), with a fast animated chain (about 44 degrees a frame) exported over frames 1-10:
+- without motion blur: largest difference 0.0018 (half-float rounding), silhouettes identical on every frame;
+- with motion blur (16 samples): largest difference 0.06. The earlier smooth-tangent bake was off by up to 0.44 there, with 10 times as many pixels off by more than 0.01.
 
 ## Tests
 
