@@ -2,11 +2,15 @@
 # -------------------------------------------------------------------------- #
 # forge_collapse_xform/scripts/forge_collapse_xform.py
 #
-# Flame Python hook: "FORGE > Tools > Collapse Transforms"
+# Flame Python hook: "FORGE > Transforms > Collapse Transforms" and
+# "FORGE > Transforms > Flatten Axes"
 #
-# Iterates selected segments, reads Resize/2D Transform/Action effects,
-# parses their setup files, builds a single collapsed Action with chained
-# axes, loads it onto the segment, and bypasses the original effects.
+# Collapse: iterates selected segments, reads Resize/2D Transform/Action
+# effects, parses their setup files, builds a single collapsed Action with
+# chained axes, loads it onto the segment, and bypasses the original effects.
+#
+# Flatten: merges each linear chain of Axis nodes inside a segment's Action
+# into one Axis (see axis_flatten.py for what qualifies and the maths).
 #
 # Effect bypass (not delete) is used because flame.delete() on active
 # timeline effects crashes Flame. bypass = True is safe.
@@ -1160,6 +1164,186 @@ def _collapse_action(selection):
             pass
 
 
+# ========================================================================== #
+# Flatten Axes
+# ========================================================================== #
+
+_FLATTEN_TITLE = "FORGE — Flatten Axes"
+
+
+def _get_flattener():
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from axis_flatten import flatten_action_text
+    return flatten_action_text
+
+
+def _flatten_segment(seg, temp_dir):
+    """Flatten the axis chains in one segment's Action effect.
+
+    Saves the Action setup, rewrites _action.action, loads it back. If the
+    load fails the original setup is written back and reloaded.
+
+    Returns:
+        dict with "status" ("ok" | "skipped" | "error"), "reason",
+        "merged" (list of "a > b > c" strings) and "notes" (list of str).
+    """
+    flatten_action_text = _get_flattener()
+    action_fx = _extract_effects(seg)["action"]
+    if action_fx is None:
+        return {"status": "skipped", "reason": "no Action effect"}
+
+    base_path = os.path.join(temp_dir, "action_flatten")
+    try:
+        action_fx.save_setup(base_path)
+    except Exception as exc:
+        _flog(f"  save_setup on Action failed: {exc}")
+        return {"status": "error", "reason": f"Action save_setup failed: {exc}"}
+
+    action_db_path = os.path.join(base_path + ".action", "_action.action")
+    if not os.path.isfile(action_db_path):
+        return {"status": "error", "reason": "_action.action not found in saved setup"}
+
+    with open(action_db_path, "r") as f:
+        original = f.read()
+
+    try:
+        result = flatten_action_text(original)
+    except Exception as exc:
+        tb = traceback.format_exc()
+        _flog(f"  flatten failed: {exc}\n{tb}")
+        return {"status": "error", "reason": f"flatten failed: {exc}"}
+
+    for note in result.skipped:
+        _flog(f"  left alone: {note}")
+
+    if not result.changed:
+        reason = "no axis chains to merge"
+        if result.skipped:
+            reason += " (" + "; ".join(result.skipped) + ")"
+        return {"status": "skipped", "reason": reason}
+
+    merged = []
+    for run in result.merged:
+        desc = " > ".join(run.names)
+        if run.baked_frames:
+            desc += f" (baked {run.baked_frames[0]}-{run.baked_frames[1]})"
+        merged.append(desc)
+        _flog(f"  merged: {desc}")
+
+    with open(action_db_path, "w") as f:
+        f.write(result.text)
+
+    try:
+        action_fx.load_setup(base_path)
+        _flog("  load_setup SUCCESS")
+    except Exception as exc:
+        tb = traceback.format_exc()
+        _flog(f"  load_setup failed, restoring original: {exc}\n{tb}")
+        try:
+            with open(action_db_path, "w") as f:
+                f.write(original)
+            action_fx.load_setup(base_path)
+            _flog("  original setup restored")
+            restored = "original restored"
+        except Exception as exc2:
+            _flog(f"  RESTORE FAILED: {exc2}")
+            restored = f"restore ALSO failed: {exc2}"
+        return {"status": "error", "reason": f"load_setup failed ({restored}): {exc}"}
+
+    return {"status": "ok", "merged": merged, "notes": result.skipped}
+
+
+def _flatten_action(selection):
+    """Menu handler: flatten axis chains in the selected segments' Actions."""
+    import flame
+
+    _flog("_flatten_action: ENTER")
+    try:
+        segments = _collect_segments_from_selection(selection)
+        with_action = [s for s in segments if _extract_effects(s)["action"] is not None]
+        _flog(f"  {len(segments)} segment(s), {len(with_action)} with an Action")
+
+        if not with_action:
+            flame.messages.show_in_dialog(
+                title=_FLATTEN_TITLE,
+                message="None of the selected segments has an Action effect.",
+                type="info",
+                buttons=["Ok"],
+            )
+            return
+
+        answer = flame.messages.show_in_dialog(
+            title=_FLATTEN_TITLE,
+            message=(
+                f"Merge each chain of Axis nodes into a single Axis in "
+                f"{len(with_action)} Action(s)?\n\n"
+                "Chains using shear, expressions, motion paths, look-at or "
+                "tracking are left alone. Animated chains are baked to a key "
+                "on every frame."
+            ),
+            type="question",
+            buttons=["Flatten"],
+            cancel_button="Cancel",
+        )
+        if answer != "Flatten":
+            _flog("  cancelled by user")
+            return
+
+        temp_root = tempfile.mkdtemp(prefix="forge_flatten_", dir="/var/tmp")
+        lines_ok, lines_skip, errors = [], [], []
+        try:
+            for index, seg in enumerate(with_action):
+                name = _seg_name(seg)
+                # Segments often share a name (the same source cut in twice):
+                # give each its own folder so setups never mix.
+                subdir = os.path.join(temp_root, f"{index:04d}_{_sanitize_name(name)}")
+                os.makedirs(subdir)
+                _flog(f"  processing: {name}")
+                result = _flatten_segment(seg, subdir)
+                _flog(f"  result: {result}")
+                if result["status"] == "ok":
+                    lines_ok.append(f"{name}: " + ", ".join(result["merged"]))
+                    lines_ok += [f"    left alone: {note}" for note in result["notes"]]
+                elif result["status"] == "skipped":
+                    lines_skip.append(f"{name}: {result['reason']}")
+                else:
+                    errors.append(f"{name}: {result['reason']}")
+        finally:
+            try:
+                shutil.rmtree(temp_root)
+            except Exception as exc:
+                _flog(f"  cleanup failed: {exc}")
+
+        parts = [f"Flattened:  {len(lines_ok)}", f"Unchanged:  {len(lines_skip)}"]
+        if lines_ok:
+            parts += ["", "Merged:"] + lines_ok
+        if lines_skip:
+            parts += ["", "Unchanged:"] + lines_skip
+        if errors:
+            parts += ["", "Errors:"] + errors
+        flame.messages.show_in_dialog(
+            title=_FLATTEN_TITLE,
+            message="\n".join(parts),
+            type="error" if errors else "info",
+            buttons=["Ok"],
+        )
+
+    except Exception:
+        tb = traceback.format_exc()
+        _flog(f"_flatten_action EXCEPTION:\n{tb}")
+        try:
+            flame.messages.show_in_dialog(
+                title=f"{_FLATTEN_TITLE} — Error",
+                message=f"Unexpected error:\n{tb}",
+                type="error",
+                buttons=["Ok"],
+            )
+        except Exception:
+            pass
+
+
 def _sanitize_name(name):
     """Make a string safe to use as a directory name."""
     return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in name)
@@ -1182,7 +1366,14 @@ def get_timeline_custom_ui_actions():
                     "isVisible": _scope_segments,
                     "execute": _collapse_action,
                     "minimumVersion": "2025",
-                }
+                },
+                {
+                    "name": "Flatten Axes",
+                    "order": 2,
+                    "isVisible": _scope_segments,
+                    "execute": _flatten_action,
+                    "minimumVersion": "2025",
+                },
             ],
         },
     ]
@@ -1201,7 +1392,14 @@ def get_media_panel_custom_ui_actions():
                     "isVisible": _scope_segments,
                     "execute": _collapse_action,
                     "minimumVersion": "2025",
-                }
+                },
+                {
+                    "name": "Flatten Axes",
+                    "order": 2,
+                    "isVisible": _scope_segments,
+                    "execute": _flatten_action,
+                    "minimumVersion": "2025",
+                },
             ],
         },
     ]
