@@ -62,11 +62,17 @@ handle's slope on load, live 2027.1), so a key has one slope: the first key
 takes the outgoing derivative, the last the incoming, and the keys between
 take the mean of the two. A corner in a source curve between the ends (a
 linear key) is therefore rounded over the frame either side of it. Where a
-derivative can't be trusted (near gimbal lock, an Euler branch flip inside
-the step, or a stepped source key - a jump after a CurveOrder constant
-segment) that side is dropped: the key takes the other side's slope, or the
-chord slope if it has none. A step itself can't be held by a cubic bake; it
-is ramped over the frame before it.
+derivative can't be trusted (near gimbal lock, or an Euler branch flip inside
+the step) that side is dropped: the key takes the other side's slope, or the
+chord slope if it has none.
+
+A stepped source key (a jump after a CurveOrder constant segment) is baked
+as a jump: an extra key _STEP_GAP (0.01 frame) before the step holds the
+value from before it, and each key's tangent comes from its own side. Flame
+lengthens handles shorter than about 0.001 frame on load (live 2027.1: a
+0.00033 handle came back 0.001, which bent the key's slope), so the gap is
+0.01, not smaller. Rendered with motion blur against the chain: 9 px over
+0.01 for a 0.5 step, 27 px for a 200 step.
 
 Channels that come out constant are written static. Runs with animated
 channels that extrapolate non-constantly are skipped: a bake over the key
@@ -749,6 +755,9 @@ def _values_at(info, frame):
 
 _SLOPE_EPS = 1e-4       # frames; step for one-sided derivatives at baked keys
 _SLOPE_MAX_STEP = 1.0   # a channel moving more than this in one eps step is a branch flip
+# Frames; a stepped source key gets a baked key this far before it. Its
+# handles are a third of this, and Flame keeps handles >= ~0.001 frame only.
+_STEP_GAP = 1e-2
 
 
 def _decompose_at(infos, frame, ref):
@@ -817,9 +826,19 @@ def _bake_run(infos):
     else:
         frames = [0]
 
+    steps = _steps(infos)
+    if key_frames and steps:
+        # A cubic can't hold a jump: key both sides of it, _STEP_GAP apart,
+        # so the bake steps where the source does instead of over a frame.
+        extra = set()
+        for d in steps:
+            if frames[0] < d <= frames[-1]:
+                extra.add(d - _STEP_GAP)
+                extra.add(d)
+        frames = sorted(set(frames) | extra)
+
     series = {ch: [] for ch in WRITTEN_CHANNELS}
     slopes = {ch: [] for ch in WRITTEN_CHANNELS}
-    steps = _steps(infos)
     ref = None
     for f in frames:
         if ref is None:
@@ -875,21 +894,24 @@ def render_channel(indent, name, frames, values, slopes=None):
     n = len(frames)
     out.append(f"{inner}Size {n}\n")
     out.append(f"{inner}KeyVersion 2\n")
-    third = 1.0 / 3.0
     for i, (f, v) in enumerate(zip(frames, values)):
         lo, hi = max(i - 1, 0), min(i + 1, n - 1)
         chord = (values[hi] - values[lo]) / (frames[hi] - frames[lo]) if hi != lo else 0.0
         slope = slopes[i] if slopes and slopes[i] is not None else chord
-        # Handles reach a third of the way to the neighbouring key (keys are 1 frame apart).
+        # Each handle reaches a third of the way to the neighbouring key: one
+        # frame apart mostly, _STEP_GAP either side of a step. An end key's
+        # outer handle mirrors its inner one.
+        r_dx = ((frames[i + 1] - f) if i < n - 1 else (f - frames[i - 1])) / 3.0
+        l_dx = ((f - frames[i - 1]) if i > 0 else (frames[1] - f)) / 3.0
         kin = inner + "\t"
         out += [
             f"{inner}Key {i}\n",
             f"{kin}Frame {_fmt(f)}\n",
             f"{kin}Value {_fmt(v)}\n",
-            f"{kin}RHandle_dX {_fmt(third)}\n",
-            f"{kin}RHandle_dY {_fmt(slope * third)}\n",
-            f"{kin}LHandle_dX {_fmt(-third)}\n",
-            f"{kin}LHandle_dY {_fmt(-slope * third)}\n",
+            f"{kin}RHandle_dX {_fmt(r_dx)}\n",
+            f"{kin}RHandle_dY {_fmt(slope * r_dx)}\n",
+            f"{kin}LHandle_dX {_fmt(-l_dx)}\n",
+            f"{kin}LHandle_dY {_fmt(-slope * l_dx)}\n",
             f"{kin}CurveMode bezier\n",
             f"{kin}CurveOrder cubic\n",
             # "smooth" makes Flame recompute the handles on load (live,

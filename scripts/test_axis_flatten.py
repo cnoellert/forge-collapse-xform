@@ -641,34 +641,63 @@ class TestCurveModes(unittest.TestCase):
 
 
 class TestSteppedKeys(unittest.TestCase):
-    """A small jump after a constant segment must not become a huge tangent."""
+    """A jump after a constant segment is baked as a jump, not a huge tangent."""
 
-    def _slopes(self, text):
+    def _check(self, axes, gap=1e-2):
+        text = simple_chain(axes)
         result = flatten_action_text(text)
-        px = _axes_by_name(result.text)["axis1"][1]["position/x"]
-        return px, {k.frame: k.r_dy / k.r_dx for k in px.keys}
+        old = _axes_by_name(text)
+        new = _axes_by_name(result.text)["axis1"][1]
+        names = [a[0] for a in axes]
+        steps = sorted({k1[0] for _, _, keys in axes for c in (keys or {}).values()
+                        for k0, k1 in zip(c, c[1:]) if k0[2] == "constant"})
+        frames = [k.frame for k in new["position/x"].keys] if new["position/x"].keys \
+            else [k.frame for k in new["position/y"].keys]
+        lo, hi = frames[0], frames[-1]
+        for i in range(int((hi - lo) * 64) + 1):
+            f = lo + i / 64
+            if any(d - gap < f < d for d in steps):
+                continue
+            world = chain_matrix([_values(old[n][1], f) for n in names])
+            merged = axis_matrix(_values(new, f))
+            _assert_matrix_close(self, world, merged, tol=1e-3)
+        return result, new
+
+    def test_small_step_mid_curve(self):
+        # The review's case: a 0.5 step under a rotated, moving chain. The
+        # old bake turned it into a ~5000/frame tangent and dived ~190 units.
+        result, new = self._check([
+            ("axis1", {"position/x": 100, "rotation/z": 30, "scaling/x": 50,
+                       "scaling/y": 50, "scaling/z": 50}, None),
+            ("axis2", {}, {"rotation/z": [(1, 0, "linear"), (10, 90, "linear")],
+                           "position/x": [(1, 0, "constant"), (5, 0.5, "linear"),
+                                          (10, 300, "linear")]}),
+        ])
+        frames = [k.frame for k in new["position/x"].keys]
+        self.assertIn(5 - 1e-2, frames)
+        self.assertIn(5, frames)
+        self.assertEqual(result.merged[0].baked_frames, (1, 10))
 
     def test_step_at_the_last_key(self):
-        text = simple_chain([
-            ("axis1", {}, None),
+        self._check([
+            ("axis1", {"rotation/z": 20}, None),
             ("axis2", {}, {"position/x": [(1, 0, "constant"), (5, 0.5, "cubic")]}),
         ])
-        px, slope = self._slopes(text)
-        self.assertTrue(all(abs(m) <= 0.5 + 1e-6 for m in slope.values()), slope)
-        for i in range(9):
-            v = eval_curve(px, 4 + i / 8)
-            self.assertGreaterEqual(v, -1e-6)
-            self.assertLessEqual(v, 0.5 + 1e-6)
 
-    def test_step_between_keys_takes_the_outgoing_slope(self):
-        text = simple_chain([
-            ("axis1", {}, None),
-            ("axis2", {}, {"position/x": [(1, 0, "constant"), (5, 0.5, "linear"),
-                                          (9, 2.5, "linear")]}),
+    def test_large_step(self):
+        self._check([
+            ("axis1", {"rotation/z": 30}, None),
+            ("axis2", {}, {"rotation/z": [(1, 0, "linear"), (10, 90, "linear")],
+                           "position/y": [(1, 0, "constant"), (7, 200, "cubic"),
+                                          (10, 250, "cubic")]}),
         ])
-        _, slope = self._slopes(text)
-        self.assertAlmostEqual(slope[5], 0.5, places=3)
-        self.assertAlmostEqual(slope[4], 0.0, places=3)
+
+    def test_fractional_step(self):
+        self._check([
+            ("axis1", {"rotation/z": 30}, None),
+            ("axis2", {}, {"position/x": [(1, 0, "constant"), (4.5, 40, "linear"),
+                                          (8, 0, "linear")]}),
+        ])
 
 
 class TestReport(unittest.TestCase):
