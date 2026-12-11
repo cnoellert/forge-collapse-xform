@@ -128,3 +128,7 @@ cd scripts && python3 -m unittest test_parsers test_axis_flatten
 ```
 
 Every flatten test checks that the merged axis's matrix equals the original chain's world matrix, frame by frame. When `forge-rays` is checked out next to this repo, the tests also merge axes inside a real Flame-written Action.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
